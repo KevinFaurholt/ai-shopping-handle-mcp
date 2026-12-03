@@ -29,7 +29,7 @@ class FakeNemlig:
     def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
         self.basket = fixture("basket") | {
-            "TimeslotUtc": "2026110316-60-180",
+            "TimeslotUtc": "2026110316-180-900",
             "DeliveryZoneId": 3,
             "DeliveryTimeSlot": {"Id": "2435672"},  # live basket field, 2026-11-03
         }
@@ -146,6 +146,14 @@ def fake(monkeypatch):
 
 async def _no_sleep(_seconds):
     return None
+
+
+@pytest.fixture(autouse=True)
+def fixture_day(monkeypatch):
+    """The fixtures' chosen slot (Nov 3) has not ended yet."""
+    monkeypatch.setattr(
+        nemlig_delivery, "_now", lambda: datetime(2026, 11, 1, 12, tzinfo=nemlig_delivery.DK)
+    )
 
 
 @pytest.fixture
@@ -319,7 +327,7 @@ async def test_search_parses_products(store, fake):
     assert bottle.unit == "l" and bottle.on_offer and bottle.offer_text == "3 for 68 kr"
     assert not bottle.available
     search = next(r for r in fake.requests if r.url.path == "/searchgateway/api/search")
-    assert search.url.params["timeslotUtc"] == "2026110316-60-180"
+    assert search.url.params["timeslotUtc"] == "2026110316-180-900"
     assert search.url.params["deliveryZoneId"] == "3"
 
 
@@ -338,6 +346,33 @@ async def test_cart_has_fees_minimum_and_warnings(store):
     assert (cart.minimum_order, cart.minimum_met) == (Decimal("300.0"), False)
     assert cart.warnings == ["Minimumskøb er 300 kr."]
     assert cart.delivery == "Tirsdag 3. nov. kl. 17-20"
+
+
+async def test_the_basket_time_is_never_called_chosen(store, fake):
+    """#211: nemlig always puts a time in the basket, its guess or the human's choice.
+    DeliverySpot is the last order, so its slot is not the basket's."""
+    fake.basket = {**fake.basket, "TimeslotUtc": "2026120514-120-900",
+                   "FormattedDeliveryTime": "lør. 05/12 kl. 15-17"}  # fmt: skip
+    info = await store.delivery_info()
+    assert info.chosen_start.isoformat() == "2026-12-05T14:00:00+00:00"
+    assert info.chosen_end.isoformat() == "2026-12-05T16:00:00+00:00"
+    assert info.edit_deadline is None  # the spot is the last order's slot, not this one
+    assert info.note.startswith("Tid i kurven: lør. 05/12 kl. 15-17. Tjek på nemlig.com")
+    assert "Valgt" not in info.note
+
+
+async def test_the_deadline_needs_the_same_slot_also_without_a_zone(store, fake):
+    fake.spot = {"TimeSlot": {"Start": "2026-11-03T17:00:00", "End": "2026-11-03T20:00:00"},
+                 "EditDeadline": "2026-11-02T23:00:00"}  # fmt: skip
+    info = await store.delivery_info()  # the basket's slot is 16:00 UTC = 17:00 Danish time
+    assert info.edit_deadline.isoformat() == "2026-11-02T23:00:00"
+
+
+async def test_no_time_in_the_basket(store, fake):
+    fake.basket = {**fake.basket, "TimeslotUtc": "", "FormattedDeliveryTime": None}
+    info = await store.delivery_info()
+    assert (info.chosen_start, info.chosen_end, info.edit_deadline) == (None, None, None)
+    assert info.note.startswith("Ingen tid i kurven.")
 
 
 async def test_cart_hides_removed_lines(store, fake):
@@ -414,12 +449,13 @@ async def test_an_ended_slot_is_not_the_chosen_one(store, monkeypatch):
     )
     info = await store.delivery_info()
     assert (info.chosen_start, info.chosen_end, info.edit_deadline) == (None, None, None)
-    assert info.note.startswith("Ingen tid valgt.")
+    assert info.note.startswith("Ingen tid i kurven.")
+    assert (await store.get_cart()).delivery is None  # both tools agree
 
 
 @pytest.mark.parametrize(("hour", "ended"), [(19, False), (20, True)])
-async def test_a_slot_without_a_zone_is_danish_time(store, fake, monkeypatch, hour, ended):
-    fake.spot = {"TimeSlot": {"Start": "2026-11-03T17:00:00", "End": "2026-11-03T20:00:00"}}
+async def test_the_basket_slot_is_utc(store, fake, monkeypatch, hour, ended):
+    """TimeslotUtc "2026110316-180-..." is 17-20 Danish time on Nov 3."""
     monkeypatch.setattr(
         nemlig_delivery, "_now", lambda: datetime(2026, 11, 3, hour, 1, tzinfo=nemlig_delivery.DK)
     )
@@ -499,7 +535,7 @@ async def test_search_works_while_pages_are_in_the_queue(store, fake):
     fake.queue = True  # seen live 2026-11-03: /?GetAsJson=1 → queue-it, /webapi/ works
     assert await store.search("mælk")
     search = next(r for r in fake.requests if r.url.path == "/searchgateway/api/search")
-    assert search.url.params["timeslotUtc"] == "2026110316-60-180"
+    assert search.url.params["timeslotUtc"] == "2026110316-180-900"
     assert search.url.params["deliveryZoneId"] == "3"
     assert "/" not in fake.paths()
 
