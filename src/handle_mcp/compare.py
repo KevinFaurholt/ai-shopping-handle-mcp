@@ -15,6 +15,7 @@ counted in `pricing`. This module picks the best product per item and compares t
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -43,6 +44,11 @@ from handle_mcp.match import (
 from handle_mcp.models import Product
 from handle_mcp.pricing import cost, multi_hint, packs, per_unit, pieces, too_much
 from handle_mcp.stores import StoreError
+from handle_mcp.units import plain
+
+# The hint on a line with no amount. One text: _counted() takes the same sentence off again.
+NO_AMOUNT = "Ingen mængde på listen: billigst {what}. Skriv en mængde, fx '1 kg'."
+NO_AMOUNT_RE = re.compile(".*?".join(re.escape(part) for part in NO_AMOUNT.split("{what}")))
 
 SEARCH_LIMIT = 50  # cheap hits sit far down: tin 14 "hakkede tomater", chicken 30 "kyllingebryst"
 
@@ -164,7 +170,7 @@ def _best(item: str, products: list[Any], on: date | None = None) -> BasketLine:
             note = " ".join(filter(None, [note, extra]))
     elif not size:
         what = f"{quantity} pakker" if quantity > 1 and produce else "pr. kg, l eller stk"
-        hint = f"Ingen mængde på listen: billigst {what}. Skriv en mængde, fx '1 kg'."
+        hint = NO_AMOUNT.format(what=what)
         note = " ".join(filter(None, [note, hint]))
     note = " ".join(filter(None, [note, multi_hint(product, count, on)]))
     until = get(product, "offer_until")
@@ -224,7 +230,17 @@ async def quote(store: Any, items: list[str]) -> BasketQuote:
         note, on = get(info, "note"), _day(info)
     except (NotImplementedError, StoreError):
         note, on = None, None
-    lines = [best_match(item, await store.search(query(item), SEARCH_LIMIT), on) for item in items]
+    lines = []
+    for item in items:
+        asked_for = plain(item)[0]  # 'kikærter 2 dåser' is '2 x kikærter' (units.py)
+        line = best_match(asked_for, await store.search(query(asked_for), SEARCH_LIMIT), on)
+        line.item = item  # the caller finds its own line again
+        if asked_for != item:  # the count is read: item_notes says how to write the amount
+            line.note = _counted(line.note)
+            for c in line.candidates:
+                if rest := _counted(c.pop("note", None)):
+                    c["note"] = rest
+        lines.append(line)
     terms = await store.terms()
     found = [ln for ln in lines if ln.product is not None]
     guesses = [ln for ln in found if ln.guess]
@@ -258,6 +274,11 @@ async def quote(store: Any, items: list[str]) -> BasketQuote:
         pickup_store=pickup_store,
         unknown_fee=get(terms, "unknown_fee"),
     )
+
+
+def _counted(note: str | None) -> str | None:
+    """A line whose pack word gave the count ('2 dåser') never says 'Ingen mængde på listen'."""
+    return " ".join(NO_AMOUNT_RE.sub(" ", note or "").split()) or None
 
 
 def _day(info: Any) -> date | None:
